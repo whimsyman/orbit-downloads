@@ -1,0 +1,63 @@
+name: Stage verified downloads
+on:
+  workflow_dispatch:
+    inputs:
+      transfer:
+        description: One-time transfer number
+        required: true
+        type: string
+      version:
+        description: Expected stable version
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Retrieve and verify the four installer packages
+        env:
+          VERSION: ${{ inputs.version }}
+          TICKET: ${{ secrets[format('ORBIT_INSTALLERS_{0}', inputs.transfer)] }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, http.client, json, os, re
+          from urllib.parse import urlsplit
+          ticket = json.loads(os.environ.pop("TICKET"))
+          version = os.environ["VERSION"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+", version) and ticket["version"] == version
+          for name in ["Orbit-Setup.exe", "Orbit-Setup.dmg", "Orbit-Setup-amd64.deb", "Orbit-Linux-x64.tar.gz"]:
+              expected, link = ticket["files"][name]
+              url = urlsplit(link)
+              assert url.scheme == "https" and url.netloc == "release-assets.githubusercontent.com"
+              conn = http.client.HTTPSConnection(url.hostname, timeout=90)
+              conn.request("GET", url.path + "?" + url.query)
+              response = conn.getresponse()
+              assert response.status == 200, "Temporary download unavailable"
+              digest = hashlib.sha256()
+              with open(name, "xb") as output:
+                  while block := response.read(1024 * 1024):
+                      digest.update(block)
+                      output.write(block)
+              assert "sha256:" + digest.hexdigest() == expected
+              with open(name + ".sha256", "x") as checksum:
+                  checksum.write(digest.hexdigest() + "  " + name + "\n")
+              print("Verified", name)
+          PY
+      - name: Upload to an unpublished release for final verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          files=(Orbit-Setup.exe Orbit-Setup.dmg Orbit-Setup-amd64.deb Orbit-Linux-x64.tar.gz)
+          for file in "${files[@]}"; do sha256sum -c "$file.sha256"; done
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target main --draft \
+            --title "Orbit Desktop $VERSION" \
+            --notes "Close Orbit before upgrading. Windows x64 uses an unsigned per-user installer. The universal Mac app has an ad hoc signature and lacks Apple notarization. macOS may block it. Linux x64 offers a Debian/Ubuntu package and a portable archive for systems that allow user namespaces. Each package has a SHA-256 checksum." \
+            "${files[@]}" *.sha256
